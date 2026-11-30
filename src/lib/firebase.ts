@@ -115,6 +115,19 @@ export function formatFirebaseAuthError(error: unknown): { code?: string; messag
   if (code === 'auth/too-many-requests') {
     return { code, message: 'Too many authentication attempts. Please wait a few minutes and try again.' };
   }
+  if (code === 'auth/unauthorized-domain') {
+    const host = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+    return {
+      code,
+      message: `Domain "${host}" is not authorized for Google Sign-In yet. Add "${host}" in Firebase Console → Authentication → Settings → Authorized domains.`,
+    };
+  }
+  if (code === 'auth/popup-blocked') {
+    return {
+      code,
+      message: 'Sign-In popup was blocked by your browser. Please allow popups for this site and try again.',
+    };
+  }
   if (code === 'auth/popup-closed-by-user') {
     return { code, message: 'Google Sign-In popup was closed before completing login.' };
   }

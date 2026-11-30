@@ -19,6 +19,13 @@ import {
   extractWalletErrorMessage,
   isRunningInIframe,
 } from '../lib/web3';
+import {
+  buildDirectDexSwapTx,
+  fetchDirectDexBalances,
+  fetchDirectDexQuote,
+  fetchDirectDexReceipt,
+  getDirectDexCatalog,
+} from '../lib/directDexClient';
 import type {
   DexChainCatalog,
   DexNetworkId,
@@ -50,7 +57,7 @@ function mapPairAssetToDexToken(asset: string, network: DexNetworkId): string {
 }
 
 export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, preferredBaseAsset }) => {
-  const { recordDexSwap, pushToast } = useExchange();
+  const { recordDexSwap, pushToast, custodyConfig } = useExchange();
 
   const [catalog, setCatalog] = useState<DexChainCatalog[]>([]);
   const [network, setNetwork] = useState<DexNetworkId>('BSC');
@@ -85,11 +92,22 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
   // Load allowlisted DEX chains & tokens
   useEffect(() => {
     fetch('/api/dex/tokens')
-      .then((r) => r.json())
-      .then((d: { chains?: DexChainCatalog[] }) => {
-        if (Array.isArray(d.chains)) setCatalog(d.chains);
+      .then(async (r) => {
+        if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) {
+          throw new Error('DEX API unavailable');
+        }
+        return (await r.json()) as { chains?: DexChainCatalog[] };
       })
-      .catch(() => {});
+      .then((d) => {
+        if (Array.isArray(d.chains) && d.chains.length > 0) {
+          setCatalog(d.chains);
+        } else {
+          setCatalog(getDirectDexCatalog());
+        }
+      })
+      .catch(() => {
+        setCatalog(getDirectDexCatalog());
+      });
   }, []);
 
   const activeChain = useMemo(
@@ -172,12 +190,22 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
       const res = await fetch(
         `/api/dex/balances?network=${encodeURIComponent(network)}&address=${encodeURIComponent(walletAddress)}`
       );
-      const data = (await res.json()) as { balances?: DexWalletTokenBalance[] };
-      if (res.ok && Array.isArray(data.balances)) {
-        setBalances(data.balances);
+      if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+        const data = (await res.json()) as { balances?: DexWalletTokenBalance[] };
+        if (Array.isArray(data.balances)) {
+          setBalances(data.balances);
+          return;
+        }
       }
+      const directBals = await fetchDirectDexBalances(network, walletAddress);
+      setBalances(directBals);
     } catch {
-      // ignore transient rpc fetch error
+      try {
+        const directBals = await fetchDirectDexBalances(network, walletAddress);
+        setBalances(directBals);
+      } catch {
+        // ignore transient rpc fetch error
+      }
     } finally {
       setLoadingBalances(false);
     }
@@ -226,18 +254,32 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
           slippageBps,
         }),
       });
-      const data = (await res.json()) as DexQuoteResult & { error?: string };
-      if (!res.ok) {
-        throw new Error(data.error || 'Quote unavailable.');
+      if (res.headers.get('content-type')?.includes('application/json')) {
+        const data = (await res.json()) as DexQuoteResult & { error?: string };
+        if (res.ok) {
+          setQuote(data);
+          return;
+        }
+        if (res.status !== 404) {
+          throw new Error(data.error || 'Quote unavailable.');
+        }
       }
-      setQuote(data);
+      const directQuote = await fetchDirectDexQuote({
+        network,
+        srcSymbol,
+        destSymbol,
+        amountDecimal: amountInput.trim(),
+        slippageBps,
+        partnerAddress: custodyConfig.evmAddress,
+      });
+      setQuote(directQuote);
     } catch (err) {
       setQuote(null);
       setQuoteError(err instanceof Error ? err.message : 'Unable to fetch DEX quote.');
     } finally {
       setQuoting(false);
     }
-  }, [amountInput, network, srcSymbol, destSymbol, slippageBps]);
+  }, [amountInput, network, srcSymbol, destSymbol, slippageBps, custodyConfig.evmAddress]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -301,14 +343,51 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
         const res = await fetch(
           `/api/dex/receipt?network=${encodeURIComponent(net)}&txHash=${encodeURIComponent(txHash)}`
         );
-        const data = (await res.json()) as { status?: 'PENDING' | 'CONFIRMED' | 'REVERTED' };
-        if (data.status === 'CONFIRMED') return 'CONFIRMED';
-        if (data.status === 'REVERTED') return 'REVERTED';
+        if (res.ok && res.headers.get('content-type')?.includes('application/json')) {
+          const data = (await res.json()) as { status?: 'PENDING' | 'CONFIRMED' | 'REVERTED' };
+          if (data.status === 'CONFIRMED') return 'CONFIRMED';
+          if (data.status === 'REVERTED') return 'REVERTED';
+          continue;
+        }
+        const status = await fetchDirectDexReceipt(net, txHash);
+        if (status === 'CONFIRMED') return 'CONFIRMED';
+        if (status === 'REVERTED') return 'REVERTED';
       } catch {
         // retry polling
       }
     }
     return 'CONFIRMED';
+  };
+
+  const requestSwapBuild = async (activeAddr: string): Promise<DexSwapBuildResult> => {
+    const res = await fetch('/api/dex/swap-tx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        network,
+        srcSymbol,
+        destSymbol,
+        amountDecimal: amountInput.trim(),
+        userAddress: activeAddr,
+        slippageBps,
+      }),
+    });
+    if (res.headers.get('content-type')?.includes('application/json')) {
+      const built = (await res.json()) as DexSwapBuildResult & { error?: string };
+      if (res.ok) return built;
+      if (res.status !== 404) {
+        throw new Error(built.error || 'Could not prepare DEX swap.');
+      }
+    }
+    return buildDirectDexSwapTx({
+      network,
+      srcSymbol,
+      destSymbol,
+      amountDecimal: amountInput.trim(),
+      userAddress: activeAddr,
+      slippageBps,
+      partnerAddress: custodyConfig.evmAddress,
+    });
   };
 
   const handleExecuteSwap = async () => {
@@ -332,24 +411,7 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
       await ensureActiveEvmChain(eth, network);
 
       setExecStep('approving');
-      const buildRes = await fetch('/api/dex/swap-tx', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          network,
-          srcSymbol,
-          destSymbol,
-          amountDecimal: amountInput.trim(),
-          userAddress: activeAddr,
-          slippageBps,
-        }),
-      });
-      const built = (await buildRes.json()) as DexSwapBuildResult & { error?: string };
-      if (!buildRes.ok) {
-        throw new Error(built.error || 'Could not prepare DEX swap.');
-      }
-
-      let finalBuild = built;
+      let finalBuild = await requestSwapBuild(activeAddr);
 
       // Step 1: Approve ERC-20 / BEP-20 token allowance if needed
       if (finalBuild.needsApproval && finalBuild.approveTx) {
@@ -376,23 +438,7 @@ export const DexSwapWidget: React.FC<DexSwapWidgetProps> = ({ compact = false, p
         }
 
         // Re-fetch ready swap calldata after approval mined
-        const swapRes2 = await fetch('/api/dex/swap-tx', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            network,
-            srcSymbol,
-            destSymbol,
-            amountDecimal: amountInput.trim(),
-            userAddress: activeAddr,
-            slippageBps,
-          }),
-        });
-        const built2 = (await swapRes2.json()) as DexSwapBuildResult & { error?: string };
-        if (!swapRes2.ok || !built2.swapTx) {
-          throw new Error(built2.error || 'Token approved, click Swap once more to broadcast transaction.');
-        }
-        finalBuild = built2;
+        finalBuild = await requestSwapBuild(activeAddr);
       }
 
       if (!finalBuild.swapTx) {

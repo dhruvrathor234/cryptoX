@@ -30,6 +30,15 @@ import {
   signOutUser,
   testFirestoreConnection,
 } from '../lib/firebase';
+import {
+  applyMiniTickerUpdates,
+  buildOrderBookSnapshot,
+  DEFAULT_EXCHANGE_NEWS,
+  fetchDirectPairSnapshot,
+  fetchDirectTickers,
+  getPairConfigByRaw,
+  roundToTick,
+} from '../lib/directMarketFeed';
 import type {
   ApiKeyRecord,
   CandleBar,
@@ -343,8 +352,15 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [toasts, setToasts] = useState<ToastNotice[]>([]);
+  const [directFeedActive, setDirectFeedActive] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const directTickerWsRef = useRef<WebSocket | null>(null);
+  const directDetailWsRef = useRef<WebSocket | null>(null);
+  const activePairRef = useRef(activePair);
+  activePairRef.current = activePair;
+  const chartIntervalRef = useRef(chartInterval);
+  chartIntervalRef.current = chartInterval;
 
   const pushToast = useCallback((t: Omit<ToastNotice, 'id'>) => {
     const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -445,7 +461,7 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         headers.Authorization = `Bearer ${token}`;
       }
       const res = await fetch('/api/custody', { headers });
-      if (!res.ok) return;
+      if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
       const data = (await res.json()) as CustodyConfig;
       setCustodyConfig((prev) => ({
         ...prev,
@@ -464,38 +480,106 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     void syncCustodyFromServer(null);
 
     fetch('/api/markets')
-      .then((r) => r.json())
-      .then((d: { tickers?: MarketTicker[] }) => {
-        if (Array.isArray(d.tickers)) setTickers(d.tickers);
+      .then(async (r) => {
+        if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) {
+          throw new Error('Local markets API unavailable');
+        }
+        return (await r.json()) as { tickers?: MarketTicker[] };
       })
-      .catch(() => {});
+      .then((d) => {
+        if (Array.isArray(d.tickers) && d.tickers.length > 0) {
+          setTickers(d.tickers);
+        } else {
+          throw new Error('Empty tickers');
+        }
+      })
+      .catch(async () => {
+        setDirectFeedActive(true);
+        const direct = await fetchDirectTickers();
+        if (direct.length > 0) setTickers(direct);
+      });
 
     fetch('/api/news')
-      .then((r) => r.json())
-      .then((d: { news?: NewsItem[] }) => {
-        if (Array.isArray(d.news)) setNews(d.news);
+      .then(async (r) => {
+        if (!r.ok || !r.headers.get('content-type')?.includes('application/json')) {
+          throw new Error('Local news API unavailable');
+        }
+        return (await r.json()) as { news?: NewsItem[] };
       })
-      .catch(() => {});
+      .then((d) => {
+        if (Array.isArray(d.news) && d.news.length > 0) {
+          setNews(d.news);
+        } else {
+          setNews(DEFAULT_EXCHANGE_NEWS);
+        }
+      })
+      .catch(() => {
+        setNews(DEFAULT_EXCHANGE_NEWS);
+      });
   }, [syncCustodyFromServer]);
 
-  // Live WebSocket market stream
+  // Live WebSocket market stream (uses local /ws when hosted with server.ts, otherwise direct Binance Vision WS)
   useEffect(() => {
     let alive = true;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let localWsWorked = false;
 
-    const connect = () => {
+    const connectDirectAllTickers = () => {
+      if (!alive) return;
+      setDirectFeedActive(true);
+      try {
+        directTickerWsRef.current?.close();
+      } catch {
+        // ignore
+      }
+      const dws = new WebSocket('wss://data-stream.binance.vision/ws/!miniTicker@arr');
+      directTickerWsRef.current = dws;
+
+      dws.onopen = () => {
+        setWsConnected(true);
+      };
+
+      dws.onmessage = (evt) => {
+        try {
+          const items = JSON.parse(evt.data as string) as Array<{
+            s: string;
+            c: string;
+            o: string;
+            h: string;
+            l: string;
+            v: string;
+            q: string;
+          }>;
+          if (Array.isArray(items)) {
+            setTickers((prev) => (prev.length > 0 ? applyMiniTickerUpdates(prev, items) : prev));
+          }
+        } catch {
+          // ignore malformed ticker frame
+        }
+      };
+
+      dws.onclose = () => {
+        if (!alive) return;
+        setWsConnected(false);
+        reconnectTimer = setTimeout(connectDirectAllTickers, 2500);
+      };
+    };
+
+    const connectLocal = () => {
       if (!alive) return;
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        localWsWorked = true;
+        setDirectFeedActive(false);
         setWsConnected(true);
         ws.send(
           JSON.stringify({
             action: 'subscribe',
-            symbol: activePair.replace('/', ''),
-            interval: chartInterval,
+            symbol: activePairRef.current.replace('/', ''),
+            interval: chartIntervalRef.current,
           })
         );
       };
@@ -548,41 +632,168 @@ export const ExchangeProvider: React.FC<{ children: React.ReactNode }> = ({ chil
 
       ws.onclose = () => {
         setWsConnected(false);
-        if (alive) {
-          reconnectTimer = setTimeout(connect, 1500);
+        if (!alive) return;
+        if (localWsWorked) {
+          reconnectTimer = setTimeout(connectLocal, 1500);
+        } else {
+          // No local WebSocket server (e.g. static Vercel deploy) -> use direct Binance Vision stream
+          connectDirectAllTickers();
         }
       };
     };
 
-    connect();
+    connectLocal();
     return () => {
       alive = false;
       if (reconnectTimer) clearTimeout(reconnectTimer);
       wsRef.current?.close();
+      directTickerWsRef.current?.close();
+      directDetailWsRef.current?.close();
     };
   }, []);
 
-  // Re-subscribe when activePair or chartInterval changes
+  // Re-subscribe when activePair, chartInterval, or directFeedActive changes
   useEffect(() => {
     const rawSym = activePair.replace('/', '');
     const ws = wsRef.current;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+
+    if (!directFeedActive && ws && ws.readyState === WebSocket.OPEN) {
       ws.send(JSON.stringify({ action: 'subscribe', symbol: rawSym, interval: chartInterval }));
-    } else {
-      // Fallback REST hydration if WS is reconnecting
-      Promise.all([
-        fetch(`/api/depth?symbol=${rawSym}`).then((r) => r.json()),
-        fetch(`/api/trades?symbol=${rawSym}`).then((r) => r.json()),
-        fetch(`/api/klines?symbol=${rawSym}&interval=${chartInterval}&limit=240`).then((r) => r.json()),
-      ])
-        .then(([ob, tr, kl]) => {
-          if (ob?.bids) setOrderBook(ob as OrderBookSnapshot);
-          if (Array.isArray(tr?.trades)) setMarketTrades(tr.trades as MarketTrade[]);
-          if (Array.isArray(kl?.bars)) setCandles(kl.bars as CandleBar[]);
-        })
-        .catch(() => {});
+      return;
     }
-  }, [activePair, chartInterval]);
+
+    let cancelled = false;
+
+    const hydratePair = async () => {
+      if (!directFeedActive) {
+        try {
+          const [obRes, trRes, klRes] = await Promise.all([
+            fetch(`/api/depth?symbol=${rawSym}`),
+            fetch(`/api/trades?symbol=${rawSym}`),
+            fetch(`/api/klines?symbol=${rawSym}&interval=${chartInterval}&limit=240`),
+          ]);
+          const isJson =
+            obRes.ok &&
+            trRes.ok &&
+            klRes.ok &&
+            obRes.headers.get('content-type')?.includes('application/json');
+          if (isJson) {
+            const [ob, tr, kl] = await Promise.all([obRes.json(), trRes.json(), klRes.json()]);
+            if (cancelled) return;
+            if (ob?.bids) setOrderBook(ob as OrderBookSnapshot);
+            if (Array.isArray(tr?.trades)) setMarketTrades(tr.trades as MarketTrade[]);
+            if (Array.isArray(kl?.bars)) setCandles(kl.bars as CandleBar[]);
+            return;
+          }
+        } catch {
+          // fall through to direct Binance Vision hydration
+        }
+      }
+
+      const snap = await fetchDirectPairSnapshot(rawSym, chartInterval);
+      if (cancelled) return;
+      if (snap.depth) setOrderBook(snap.depth);
+      if (snap.trades.length > 0) setMarketTrades(snap.trades);
+      if (snap.candles.length > 0) setCandles(snap.candles);
+    };
+
+    void hydratePair();
+
+    if (directFeedActive) {
+      try {
+        directDetailWsRef.current?.close();
+      } catch {
+        // ignore
+      }
+      const cfg = getPairConfigByRaw(rawSym);
+      const lower = cfg.rawSymbol.toLowerCase();
+      const validInterval = ['1m', '5m', '15m', '1h', '4h', '1d', '1w'].includes(chartInterval)
+        ? chartInterval
+        : '1h';
+      const detailWs = new WebSocket(
+        `wss://data-stream.binance.vision/stream?streams=${lower}@depth20@500ms/${lower}@trade/${lower}@kline_${validInterval}`
+      );
+      directDetailWsRef.current = detailWs;
+
+      detailWs.onmessage = (evt) => {
+        if (cancelled) return;
+        try {
+          const packet = JSON.parse(evt.data as string) as {
+            stream?: string;
+            data?: Record<string, unknown>;
+          };
+          if (!packet?.stream || !packet?.data) return;
+
+          if (packet.stream.includes('@depth20')) {
+            const bidsRaw = (packet.data.bids as Array<[string, string]>) || [];
+            const asksRaw = (packet.data.asks as Array<[string, string]>) || [];
+            setOrderBook(buildOrderBookSnapshot(cfg.rawSymbol, bidsRaw, asksRaw));
+          } else if (packet.stream.includes('@trade')) {
+            const px = parseFloat(String(packet.data.p || '0'));
+            const qty = parseFloat(String(packet.data.q || '0'));
+            const time = Number(packet.data.T || Date.now());
+            const isBuyerMaker = Boolean(packet.data.m);
+            if (px > 0 && qty > 0) {
+              const tr: MarketTrade = {
+                id: `live_${cfg.rawSymbol}_${packet.data.t || Date.now()}`,
+                symbol: cfg.symbol,
+                price: roundToTick(px, cfg.tickSize),
+                amount: qty,
+                time,
+                isBuyerMaker,
+              };
+              setMarketTrades((prev) => [tr, ...prev.slice(0, 49)]);
+            }
+          } else if (packet.stream.includes('@kline_')) {
+            const k = packet.data.k as {
+              t: number;
+              o: string;
+              h: string;
+              l: string;
+              c: string;
+              v: string;
+            };
+            if (k) {
+              const liveBar: CandleBar = {
+                time: Math.floor(k.t / 1000),
+                open: parseFloat(k.o),
+                high: parseFloat(k.h),
+                low: parseFloat(k.l),
+                close: parseFloat(k.c),
+                volume: parseFloat(k.v),
+              };
+              setCandles((prev) => {
+                if (prev.length === 0) return [liveBar];
+                const last = prev[prev.length - 1];
+                if (last.time === liveBar.time) {
+                  const next = prev.slice(0, -1);
+                  next.push(liveBar);
+                  return next;
+                }
+                if (liveBar.time > last.time) {
+                  return [...prev.slice(-299), liveBar];
+                }
+                return prev;
+              });
+            }
+          }
+        } catch {
+          // ignore malformed stream frame
+        }
+      };
+    }
+
+    return () => {
+      cancelled = true;
+      if (directFeedActive) {
+        try {
+          directDetailWsRef.current?.close();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [activePair, chartInterval, directFeedActive]);
 
   // Bootstrap new real user account in Firestore (zero starter balance; starts Unverified until KYC)
   const ensureUserInitialized = useCallback(async (user: User) => {
