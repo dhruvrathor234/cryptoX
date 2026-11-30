@@ -1,0 +1,8 @@
+{
+  "name": "CryptoX",
+  "description": "CryptoX — Professional spot and margin cryptocurrency exchange with real-time TradingView charts, live order book matching, multi-wallet management, and hardened account security.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

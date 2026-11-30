@@ -1,0 +1,173 @@
+// Security rule validation suite covering the Dirty Dozen attack payloads
+// against CryptoX Firestore rules (run against Firestore emulator when available).
+
+export interface SecurityTestCase {
+  id: string;
+  description: string;
+  operation: 'get' | 'list' | 'create' | 'update' | 'delete';
+  path: string;
+  authUid: string | null;
+  emailVerified: boolean;
+  payload?: Record<string, unknown>;
+  expected: 'ALLOW' | 'PERMISSION_DENIED';
+}
+
+export const DIRTY_DOZEN_TESTS: SecurityTestCase[] = [
+  {
+    id: 'DD-01',
+    description: 'Cross-user wallet read denied',
+    operation: 'get',
+    path: '/users/userA/wallets/USDT',
+    authUid: 'userB',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-02',
+    description: 'Cross-user order list scraping denied',
+    operation: 'list',
+    path: '/users/userA/orders',
+    authUid: 'userB',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-03',
+    description: 'Identity spoofing on profile create denied',
+    operation: 'create',
+    path: '/users/userA',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { uid: 'userB' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-04',
+    description: 'Shadow field injection on wallet create denied',
+    operation: 'create',
+    path: '/users/userA/wallets/BTC',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { userId: 'userA', asset: 'BTC', isAdmin: true },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-05',
+    description: 'Negative balance poisoning denied',
+    operation: 'update',
+    path: '/users/userA/wallets/USDT',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { spotAvailable: -500 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-06',
+    description: 'Terminal order state tampering denied',
+    operation: 'update',
+    path: '/users/userA/orders/ord_filled_1',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { status: 'OPEN' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-07',
+    description: 'Immutable trade deletion denied',
+    operation: 'delete',
+    path: '/users/userA/trades/tr_1',
+    authUid: 'userA',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-08',
+    description: 'Immutable transfer tampering denied',
+    operation: 'update',
+    path: '/users/userA/transfers/tx_1',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { amount: 999999 },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-09',
+    description: 'Path variable ID poisoning denied',
+    operation: 'create',
+    path: '/users/userA/orders/' + 'x$'.repeat(100),
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { userId: 'userA' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-10',
+    description: 'Unverified email spoofing denied',
+    operation: 'create',
+    path: '/users/userA/security/settings',
+    authUid: 'userA',
+    emailVerified: false,
+    payload: { userId: 'userA', twoFactorEnabled: false },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-11',
+    description: 'Client-forged timestamp denied',
+    operation: 'create',
+    path: '/users/userA/orders/ord_backdate',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { createdAt: '2020-01-01T00:00:00Z' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-12',
+    description: 'Unbounded API key permissions array denied',
+    operation: 'create',
+    path: '/users/userA/apiKeys/key_1',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { permissions: ['A', 'B', 'C', 'D', 'E', 'F'] },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-13',
+    description: 'Non-admin custody wallet overwrite denied',
+    operation: 'update',
+    path: '/config/custody',
+    authUid: 'userB',
+    emailVerified: true,
+    payload: { evmAddress: '0x000000000000000000000000000000000000dEaD' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-14',
+    description: 'Cross-user claimedDeposits tamper denied',
+    operation: 'update',
+    path: '/claimedDeposits/ETH_0xabc123',
+    authUid: 'userB',
+    emailVerified: true,
+    payload: { claimedByUid: 'userB' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-15',
+    description: 'Non-admin self-approval on withdrawalRequests denied',
+    operation: 'update',
+    path: '/withdrawalRequests/wd_1',
+    authUid: 'userA',
+    emailVerified: true,
+    payload: { status: 'COMPLETED', payoutTxHash: '0x1234567890abcdef' },
+    expected: 'PERMISSION_DENIED',
+  },
+  {
+    id: 'DD-16',
+    description: 'Cross-user withdrawalRequests read denied',
+    operation: 'get',
+    path: '/withdrawalRequests/wd_userA_1',
+    authUid: 'userB',
+    emailVerified: true,
+    expected: 'PERMISSION_DENIED',
+  },
+];
+
